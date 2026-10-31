@@ -113,13 +113,12 @@ pconcatMap f = pconcatMapWith defaultParOpts f
 
 --' Map each element into a monoid and combine the results.
 --'
---' The map runs in parallel; the combine is a sequential left fold. That is
---' deliberate. The list is already in memory, so the fold is cheap next to the
---' mapping, and a fixed fold order makes the answer identical on four cores
---' and on sixty-four -- which a tree reduction over `Real` would not be, since
---' floating-point addition is not associative.
+--' The map runs in parallel; the combine is the monoid's `mconcat`, in list
+--' order. That is deliberate. A fixed combine order makes the answer identical
+--' on four cores and on sixty-four -- which a tree reduction over `Real` would
+--' not be, since floating-point addition is not associative.
 pfoldMapWith :: Monoid m => ParOpts -> (a -> m) -> [a] -> m
-pfoldMapWith opts f xs = fold (<>) mempty (pmapWith opts f xs)
+pfoldMapWith opts f xs = mconcat (pmapWith opts f xs)
 
 pfoldMap :: Monoid m => (a -> m) -> [a] -> m
 pfoldMap f = pfoldMapWith defaultParOpts f
