@@ -3,6 +3,9 @@
 --' Every function here is a drop-in for a sequential counterpart and returns
 --' the same answer: results are in input order and do not depend on the worker
 --' count. Parallelism is an implementation choice, not a change of meaning.
+--' The exceptions are in rounding: `pfoldMapWith` groups a floating-point
+--' combine by blocks fixed by the list's length, and `psreduceWith` and its
+--' relatives group a floating-point merge by the schedule.
 --'
 --' The compiler realizes each function in the pool that already runs the
 --' function being mapped, so the common case is an in-pool call. A mapped
@@ -56,8 +59,20 @@ data ParOrder = InputOrder | ArrivalOrder
 --' point; override fields from it rather than building one from scratch, so a
 --' later field does not silently change your meaning.
 record ParOpts where
-  --' Concurrent workers. `Null` selects `MORLOC_THREADS` if it is set to a
-  --' positive count, otherwise the pool's core count.
+  --' Concurrent workers
+  --'
+  --' A positive count is used as given. `Null`, or a count below 1, selects
+  --' `MORLOC_THREADS` when it holds a count: ASCII digits, optionally with
+  --' spaces around them, at least 1 and at most 2^63 - 1. Anything else in it
+  --' is ignored. Otherwise the count is the CPUs the process may use: those
+  --' in its CPU affinity mask, limited on Linux by the CPU quotas of its
+  --' cgroup and every ancestor, ceil(quota / period) for the smallest. The
+  --' quotas are cgroup v2 `cpu.max` and cgroup v1 `cpu.cfs_quota_us` over
+  --' `cpu.cfs_period_us`. The runtime reads the CPUs again at most once a
+  --' second; every backend takes the count once per call, and not at all
+  --' for a list of fewer than two elements. The work units follow the count;
+  --' in C++ at most 256 threads run them, the caller and the runtime's
+  --' helper threads, which outlive the call.
   workers :: ?Int
 
   --' Elements per work unit. Read only under `FixedChunks`.
@@ -76,8 +91,10 @@ record ParOpts where
   --' batch at a time.
   inflight :: ?Int
 
---' Sensible defaults: `MORLOC_THREADS` or every core, a shrinking schedule,
---' input order.
+--' Default options: shrinking schedule, input order
+--'
+--' The worker count is `MORLOC_THREADS` or the CPUs the process may use; see
+--' `workers`.
 defaultParOpts :: ParOpts
 defaultParOpts =
   { workers = Null
@@ -111,14 +128,33 @@ pfilter p = pfilterWith defaultParOpts p
 pconcatMap :: (a -> [b]) -> [a] -> [b]
 pconcatMap f = pconcatMapWith defaultParOpts f
 
---' Map each element into a monoid and combine the results.
+--' Map each element into a monoid and combine the results
 --'
---' The map runs in parallel; the combine is the monoid's `mconcat`, in list
---' order. That is deliberate. A fixed combine order makes the answer identical
---' on four cores and on sixty-four -- which a tree reduction over `Real` would
---' not be, since floating-point addition is not associative.
+--' The list is cut into blocks that depend on its length alone: at most 256
+--' contiguous blocks of ceil(n / 256) elements. Each block maps its elements
+--' and combines them with one `mconcat`; the blocks run in parallel, and
+--' their results are combined with `mconcat` in list order. The answer is
+--' therefore the same under every worker count and schedule, on four cores
+--' and on sixty-four. For a monoid whose `<>` is associative (exact integer
+--' sums, lists, strings) it equals `mconcat (map f xs)`; for floating point,
+--' which is not associative, it may differ from that in rounding.
 pfoldMapWith :: Monoid m => ParOpts -> (a -> m) -> [a] -> m
-pfoldMapWith opts f xs = mconcat (pmapWith opts f xs)
+pfoldMapWith opts f xs = pfoldMapBlocks opts f mconcat xs
+
+--' Fold a list in parallel blocks fixed by its length
+--'
+--' The primitive behind `pfoldMapWith`, given the combine explicitly:
+--' `pfoldMapBlocks opts f c xs` cuts `xs` into the blocks `pfoldMapWith`
+--' describes, applies `c` to each block's list of `f` results, and `c` again
+--' to the block results in order. `c []` is the result for an empty list.
+pfoldMapBlocks ::
+  ParOpts ->
+  --' map: one element to a monoid value
+  (a -> m) ->
+  --' combine: a list of monoid values to one, in order
+  ([m] -> m) ->
+  [a] ->
+  m
 
 pfoldMap :: Monoid m => (a -> m) -> [a] -> m
 pfoldMap f = pfoldMapWith defaultParOpts f
@@ -209,13 +245,18 @@ psfoldMap f = psfoldMapWith defaultParOpts f
 --' The parallel form of stream's `reduce`. Each batch from the pull is cut
 --' into work units by `chunking`; workers turn units into summaries with
 --' `summarize`, and the calling thread merges them in stream order. `merge`
---' must be associative, so the result does not depend on the worker count or
---' the schedule; it need not commute. `summarize []` must be its identity, and
---' `finish` turns the final summary into the result. Summaries are merged as
---' a binary counter, so a summary that grows with its input (a table of
---' counts) costs O(n log n) merging, not O(n^2). Reading overlaps with
---' summarizing. A read failure is returned as `Err`; a failure in a function
---' propagates.
+--' must be associative; it need not commute. The units depend on the batches,
+--' on `chunking` and, under `EvenChunks` and `ShrinkingChunks`, on the worker
+--' count. An exact merge (integers, lists, counts) therefore gives the same
+--' result under every option, but a floating-point merge such as a sum over
+--' `Real` may differ in rounding between worker counts and schedules. Under
+--' `FixedChunks` the units depend only on the batches and `chunkSize`, so the
+--' result is the same at every worker count. `summarize []` must be its
+--' identity, and `finish` turns the final summary into the result. Summaries
+--' are merged as a binary counter, so a summary that grows with its input (a
+--' table of counts) costs O(n log n) merging, not O(n^2). Reading overlaps
+--' with summarizing. A read failure is returned as `Err`; a failure in a
+--' function propagates.
 psreduceWith ::
   ParOpts ->
   --' summarize: one work unit to a summary

@@ -150,6 +150,105 @@ reductions
       (pfoldMapWith manyWorkers show big)
   . testEqual "pfoldMap []" (pfoldMap show none) ""
 
+-- Block folds
+---------------
+
+-- An exact monoid and one over floating point, defined here so every backend
+-- folds the same instance.
+record SumI where
+  si :: Int
+
+instance Semigroup SumI where
+  (<>) a b = {si = .si a + .si b}
+
+instance Monoid SumI where
+  mempty = {si = 0}
+  mconcat xs = fold (\a b -> a <> b) {si = 0} xs
+
+record SumR where
+  sr :: Real
+
+instance Semigroup SumR where
+  (<>) a b = {sr = .sr a + .sr b}
+
+instance Monoid SumR where
+  mempty = {sr = 0.0}
+  mconcat xs = fold (\a b -> a <> b) {sr = 0.0} xs
+
+sumI :: Int -> SumI
+sumI x = {si = x * 3 - 1000}
+
+-- `bigSmall` (below) as a monoid value.
+sumR :: Int -> SumR
+sumR i = {sr = bigSmall i}
+
+minInt :: Int -> Int -> Int
+minInt a b = ? a < b = a : b
+
+sliceList :: Int -> Int -> [a] -> [a]
+sliceList lo hi xs = .[lo:hi] xs
+
+-- The blocks `pfoldMapWith` promises: ceil(n / 256) elements each.
+blockSize :: Int -> Int
+blockSize n = ? n == 0 = 1 : (n + 255) // 256
+
+-- The blocks of `xs`, whose length is `n`.
+blocksOf :: Int -> [a] -> [[a]]
+blocksOf n xs = map
+  (\b -> sliceList (b * blockSize n) (minInt ((b + 1) * blockSize n) n) xs)
+  (range 0 ((n + blockSize n - 1) // blockSize n))
+
+-- The fold `pfoldMapWith` promises for `range 0 n`, computed sequentially.
+serialBlocks :: Monoid m => (Int -> m) -> Int -> m
+serialBlocks f n = mconcat (map (\blk -> mconcat (map f blk)) (blocksOf n (range 0 n)))
+
+fixedOne :: ParOpts
+fixedOne = .(.chunking = FixedChunks, .chunkSize = 1) defaultParOpts
+
+-- Every schedule at 1, 2, 7 and 12 workers.
+foldOpts :: [ParOpts]
+foldOpts = concatMap
+  (\o -> map (\w -> .(.workers = w) o) [1, 2, 7, 12])
+  [evenOpts, defaultParOpts, fixedOne, fixedOpts, fixedOversized]
+
+realFolds :: [Int] -> [Real]
+realFolds xs = map (\o -> .sr (pfoldMapWith o sumR xs)) foldOpts
+
+intFolds :: [Int] -> [Int]
+intFolds xs = map (\o -> .si (pfoldMapWith o sumI xs)) foldOpts
+
+listFolds :: [Int] -> [[Int]]
+listFolds xs = map (\o -> pfoldMapWith o twice xs) foldOpts
+
+strFolds :: [Int] -> [Str]
+strFolds xs = map (\o -> pfoldMapWith o show xs) foldOpts
+
+everyOpt :: a -> [a]
+everyOpt x = map (\o -> x) foldOpts
+
+blockFoldAt :: Int -> Test
+blockFoldAt n
+  = testEqual ("real sum, n-fixed blocks, n = " <> show n)
+      (realFolds (range 0 n)) (everyOpt (.sr (serialBlocks sumR n)))
+  . testEqual ("int sum == serial, n = " <> show n)
+      (intFolds (range 0 n)) (everyOpt (.si (mconcat (map sumI (range 0 n)))))
+  . testEqual ("list == serial, n = " <> show n)
+      (listFolds (range 0 n)) (everyOpt (concatMap twice (range 0 n)))
+  . testEqual ("str == serial, n = " <> show n)
+      (strFolds (range 0 n)) (everyOpt (fold (\acc x -> acc <> show x) "" (range 0 n)))
+
+blockFolds :: Test
+blockFolds
+  = testTrue "the adversarial real sum depends on the grouping"
+      (.sr (serialBlocks sumR 1000) != .sr (mconcat (map sumR (range 0 1000))))
+  . blockFoldAt 0
+  . blockFoldAt 1
+  . blockFoldAt 255
+  . blockFoldAt 256
+  . blockFoldAt 257
+  . blockFoldAt 1000
+  . blockFoldAt 5000
+
 -- A failure inside a worker must reach the caller with its message intact,
 -- whether the input spans one work unit or many.
 failAt :: Int -> Int
@@ -565,6 +664,7 @@ streamFiles s = do
 listGroups :: Test
 listGroups
   = group "Failures carry their message" failures
+  . group "Block folds depend on n only" blockFolds
   . group "Reductions are order-stable" reductions
   . group "Schedules agree" schedules
   . group "Equivalence with the sequential form" equivalence
